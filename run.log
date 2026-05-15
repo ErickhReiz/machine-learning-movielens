@@ -1,0 +1,19 @@
+[1] "Loading data..."
+[1] "Merging datasets..."
+Warning message:
+In set.seed(1, sample.kind = "Rounding") :
+  non-uniform 'Rounding' sampler used
+Joining with `by = join_by(userId, movieId, rating, timestamp, title, genres)`
+Warning message:
+In set.seed(1, sample.kind = "Rounding") :                                 s)`
+  non-uniform 'Rounding' sampler used
+[1] "Splitting edx into train_set and validation_set..."
+Joining with `by = join_by(userId, movieId, rating, timestamp, title, genres)`
+[1] "Naive RMSE: 1.05990428924937"                                         s)`
+[1] "Movie Effects RMSE: 0.9437429136878"
+[1] "Movie + User Effects RMSE: 0.865931912527302"
+[1] "Tuning lambda for regularization..."
+[1] "Best lambda: 4.75"
+[1] "Regularized RMSE on validation_set: 0.865242084230008"
+[1] "Training final model on full edx dataset and evaluating on final_holdout_test..."                                                                ut_test..."
+[1] "Final Holdout Test RMSE: 0.864708980938919"

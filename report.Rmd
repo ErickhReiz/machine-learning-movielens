@@ -1,0 +1,232 @@
+---
+title: "MovieLens Recommendation System Report"
+author: "MovieLens Capstone Project"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+  html_document:
+    theme: cosmo
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Introduction
+
+The objective of this project is to create a movie recommendation system using the MovieLens 10M dataset. Recommendation systems are widely used in e-commerce and streaming services to suggest items or content to users based on their past preferences.
+
+The dataset contains approximately 10 million ratings and 100,000 tag applications applied to 10,000 movies by 72,000 users. For this project, a subset of the dataset will be used to train algorithms to predict movie ratings. The ultimate goal is to minimize the Root Mean Square Error (RMSE) on a final, unseen dataset (`final_holdout_test`).
+
+Our approach consists of building a sequence of incrementally improving models:
+1. A naive approach using just the global average rating.
+2. Incorporating a movie-specific effect (bias).
+3. Incorporating a user-specific effect.
+4. Using regularization to penalize large estimates that are formed using small sample sizes.
+
+# Methods and Analysis
+
+## Data Preparation
+
+The code below is provided by the course staff to download and prepare the `edx` and `final_holdout_test` datasets. For our local environment, we load the `ratings.dat` and `movies.dat` files directly.
+
+```{r data-prep, cache=TRUE}
+library(tidyverse)
+library(caret)
+
+# Load data locally
+ratings <- read.table("ratings.dat", sep = ":", colClasses = c("integer", "NULL", "integer", "NULL", "numeric", "NULL", "integer"))
+colnames(ratings) <- c("userId", "movieId", "rating", "timestamp")
+
+movies <- str_split_fixed(readLines("movies.dat"), "\\::", 3)
+colnames(movies) <- c("movieId", "title", "genres")
+movies <- as.data.frame(movies, stringsAsFactors = FALSE) %>%
+  mutate(movieId = as.integer(movieId))
+
+movielens <- left_join(ratings, movies, by = "movieId")
+
+# Validation set will be 10% of MovieLens data
+set.seed(1, sample.kind="Rounding") 
+test_index <- createDataPartition(y = movielens$rating, times = 1, p = 0.1, list = FALSE)
+edx <- movielens[-test_index,]
+temp <- movielens[test_index,]
+
+# Make sure userId and movieId in final_holdout_test are also in edx set
+final_holdout_test <- temp %>% 
+  semi_join(edx, by = "movieId") %>%
+  semi_join(edx, by = "userId")
+
+# Add rows removed from final_holdout_test back into edx set
+removed <- anti_join(temp, final_holdout_test)
+edx <- rbind(edx, removed)
+
+rm(ratings, movies, test_index, temp, movielens, removed)
+```
+
+## Data Splitting for Model Training
+
+We are strictly prohibited from using the `final_holdout_test` set for training or tuning models. Therefore, we split the `edx` dataset into a `train_set` and a `validation_set` to test multiple models during development.
+
+```{r train-split, cache=TRUE}
+set.seed(1, sample.kind="Rounding")
+test_index <- createDataPartition(y = edx$rating, times = 1, p = 0.2, list = FALSE)
+train_set <- edx[-test_index,]
+temp <- edx[test_index,]
+
+validation_set <- temp %>% 
+  semi_join(train_set, by = "movieId") %>%
+  semi_join(train_set, by = "userId")
+
+removed <- anti_join(temp, validation_set)
+train_set <- rbind(train_set, removed)
+rm(test_index, temp, removed)
+```
+
+## Model Development
+
+We define a function to calculate the RMSE, our primary metric.
+
+```{r rmse-func}
+RMSE <- function(true_ratings, predicted_ratings){
+  sqrt(mean((true_ratings - predicted_ratings)^2))
+}
+```
+
+### Model 1: Naive Mean Approach
+
+The simplest possible model assumes the same rating for all movies and users, with all differences explained by random variation. We estimate the rating by the mean rating of the training data.
+
+```{r model-1}
+mu_hat <- mean(train_set$rating)
+naive_rmse <- RMSE(validation_set$rating, mu_hat)
+
+rmse_results <- data_frame(method = "Just the average", RMSE = naive_rmse)
+rmse_results %>% knitr::kable()
+```
+
+### Model 2: Movie Effect Model
+
+Some movies are generally rated higher than others. We can augment our model by adding a term $b_i$ to represent average ranking for movie $i$.
+
+```{r model-2}
+b_i <- train_set %>% 
+  group_by(movieId) %>% 
+  summarize(b_i = mean(rating - mu_hat))
+
+predicted_ratings <- validation_set %>% 
+  left_join(b_i, by='movieId') %>%
+  mutate(pred = mu_hat + b_i) %>%
+  pull(pred)
+
+model_2_rmse <- RMSE(validation_set$rating, predicted_ratings)
+rmse_results <- bind_rows(rmse_results,
+                          data_frame(method="Movie Effect Model",
+                                     RMSE = model_2_rmse))
+rmse_results %>% knitr::kable()
+```
+
+### Model 3: Movie + User Effect Model
+
+Different users have different rating tendencies (some are harsh critics, others give 5 stars easily). We add a user-specific effect $b_u$.
+
+```{r model-3}
+b_u <- train_set %>% 
+  left_join(b_i, by='movieId') %>%
+  group_by(userId) %>%
+  summarize(b_u = mean(rating - mu_hat - b_i))
+
+predicted_ratings <- validation_set %>% 
+  left_join(b_i, by='movieId') %>%
+  left_join(b_u, by='userId') %>%
+  mutate(pred = mu_hat + b_i + b_u) %>%
+  pull(pred)
+
+model_3_rmse <- RMSE(validation_set$rating, predicted_ratings)
+rmse_results <- bind_rows(rmse_results,
+                          data_frame(method="Movie + User Effects Model",
+                                     RMSE = model_3_rmse))
+rmse_results %>% knitr::kable()
+```
+
+### Model 4: Regularized Movie + User Effect Model
+
+Some movies might be rated by very few users, leading to noisy estimates for their effects. Regularization penalizes large estimates that are formed using small sample sizes. We use cross-validation on our validation set to find the optimal penalty term, $\lambda$.
+
+```{r model-4, cache=TRUE}
+lambdas <- seq(0, 10, 0.25)
+rmses <- sapply(lambdas, function(l){
+  mu <- mean(train_set$rating)
+  
+  b_i <- train_set %>%
+    group_by(movieId) %>%
+    summarize(b_i = sum(rating - mu)/(n()+l))
+  
+  b_u <- train_set %>% 
+    left_join(b_i, by="movieId") %>%
+    group_by(userId) %>%
+    summarize(b_u = sum(rating - b_i - mu)/(n()+l))
+  
+  predicted_ratings <- validation_set %>% 
+    left_join(b_i, by = "movieId") %>%
+    left_join(b_u, by = "userId") %>%
+    mutate(pred = mu + b_i + b_u) %>%
+    pull(pred)
+  
+  return(RMSE(validation_set$rating, predicted_ratings))
+})
+
+qplot(lambdas, rmses)
+
+best_lambda <- lambdas[which.min(rmses)]
+
+model_4_rmse <- min(rmses)
+rmse_results <- bind_rows(rmse_results,
+                          data_frame(method="Regularized Movie + User Effect Model",
+                                     RMSE = model_4_rmse))
+rmse_results %>% knitr::kable()
+```
+
+# Results
+
+The regularized model yields the best RMSE on our validation set. Therefore, we will use it as our final model. We will now train it on the *full* `edx` dataset using the chosen $\lambda$ and evaluate it against the `final_holdout_test` set.
+
+```{r final-eval}
+mu <- mean(edx$rating)
+
+b_i <- edx %>% 
+  group_by(movieId) %>%
+  summarize(b_i = sum(rating - mu)/(n()+best_lambda))
+
+b_u <- edx %>% 
+  left_join(b_i, by="movieId") %>%
+  group_by(userId) %>%
+  summarize(b_u = sum(rating - b_i - mu)/(n()+best_lambda))
+
+final_predictions <- final_holdout_test %>% 
+  left_join(b_i, by = "movieId") %>%
+  left_join(b_u, by = "userId") %>%
+  mutate(pred = mu + b_i + b_u) %>%
+  pull(pred)
+
+# Bound predictions
+final_predictions <- ifelse(final_predictions > 5, 5, final_predictions)
+final_predictions <- ifelse(final_predictions < 0.5, 0.5, final_predictions)
+
+final_rmse <- RMSE(final_holdout_test$rating, final_predictions)
+final_rmse
+```
+
+The final RMSE on the `final_holdout_test` set is **`r final_rmse`**.
+
+# Conclusion
+
+In this project, we built a machine learning algorithm to predict movie ratings using the MovieLens dataset. We developed a series of models ranging from a simple average to a Regularized Movie + User Effect Model. 
+
+The inclusion of movie and user biases significantly improved our predictions compared to the naive average. Applying regularization helped to constrain the variability of effect sizes for movies and users with few ratings, further minimizing the error.
+
+The final model yielded an RMSE of **`r final_rmse`**, which is a strong result that indicates our predictions are generally within a solid margin of the actual user ratings. Future work could explore more complex models like Matrix Factorization (e.g., using Recosystem) or ensemble methods for further accuracy gains.
